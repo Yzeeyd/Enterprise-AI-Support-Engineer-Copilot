@@ -1,3 +1,4 @@
+import argparse
 import json
 from pathlib import Path
 
@@ -22,18 +23,66 @@ QUESTIONS_PATH = (
 )
 
 
-def load_questions():
+METRICS = [
+    "hit_rate@1",
+    "hit_rate@3",
+    "hit_rate@5",
+    "mrr@5",
+    "ndcg@5"
+]
+
+
+def load_questions(lang: str = "all"):
     with open(
         QUESTIONS_PATH,
         "r",
         encoding="utf-8"
     ) as file:
-        return json.load(file)
+        questions = json.load(file)
+
+    if lang != "all":
+        questions = [q for q in questions if q.get("lang") == lang]
+
+    return questions
+
+
+def score_queries(qrels_data: dict, run_data: dict, query_ids: list) -> dict:
+    """Compute retrieval metrics for a subset of queries."""
+
+    qrels = Qrels({qid: qrels_data[qid] for qid in query_ids})
+    run = Run({qid: run_data[qid] for qid in query_ids})
+
+    scores = evaluate(qrels, run, METRICS)
+
+    # ranx returns a float when only one metric is asked for
+    return {metric: float(scores[metric]) for metric in METRICS}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Document-level retrieval evaluation"
+    )
+    parser.add_argument(
+        "--lang",
+        choices=["all", "ar", "en"],
+        default="all",
+        help="Evaluate only questions in this language",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional path to save metrics and top-1 misses as JSON",
+    )
+    return parser.parse_args()
 
 
 def main():
 
-    questions = load_questions()
+    args = parse_args()
+    output_path = args.output
+
+    questions = load_questions(args.lang)
 
     client = get_opensearch_client()
 
@@ -176,28 +225,20 @@ def main():
 
     # -----------------------------
     # Calculate retrieval metrics
+    # (overall + per language)
     # -----------------------------
 
-    qrels = Qrels(
-        qrels_data
-    )
+    groups = {"all": [q["id"] for q in questions]}
 
-    run = Run(
-        run_data
-    )
+    for item in questions:
+        lang = item.get("lang", "unknown")
+        groups.setdefault(lang, []).append(item["id"])
 
+    report = {}
 
-    scores = evaluate(
-        qrels,
-        run,
-        [
-            "hit_rate@1",
-            "hit_rate@3",
-            "hit_rate@5",
-            "mrr@5",
-            "ndcg@5"
-        ]
-    )
+    for group, query_ids in groups.items():
+        scores = score_queries(qrels_data, run_data, query_ids)
+        report[group] = {"queries": len(query_ids), **scores}
 
 
     # -----------------------------
@@ -212,19 +253,24 @@ def main():
         "=" * 40
     )
 
+    for group, result in report.items():
 
-    print(
-        f"Queries         "
-        f"{len(questions)}"
-    )
+        print(f"\n[{group}]  queries: {result['queries']}")
 
+        for metric in METRICS:
+            print(f"{metric:<15} {result[metric]:.4f}")
 
-    for metric, score in scores.items():
-
-        print(
-            f"{metric:<15} "
-            f"{score:.4f}"
+    if output_path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                {"metrics": report, "top1_misses": top1_misses},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
         )
+        print(f"\nSaved results to {output_path}")
 
 
     # -----------------------------
